@@ -9,9 +9,9 @@
 set -euo pipefail
 
 LABEL="${1:?usage: patch.sh <local version label, e.g. gladia.1>}"
-GO_MIN=1.27.3                       # CVE-2026-78667, CVE-2026-78669, CVE-2026-97031, CVE-2026-111943 (eMudhra) (Go stdlib)
+GO_MIN=1.27.5                       # CVE-2026-78667, CVE-2026-78669, CVE-2026-97031, CVE-2026-111943 (eMudhra), CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049, CVE-2026-97050, CVE-2026-97053 (Go stdlib)
 MODULES=(
-    "golang.org/x/net@v0.62.0"      # CVE-2026-78669, CVE-2026-78661
+    "golang.org/x/net@v0.64.0"      # CVE-2026-78669, CVE-2026-78661, CVE-2026-97044, CVE-2026-97047
 )
 
 # true when version $1 < version $2 (both without a leading v)
