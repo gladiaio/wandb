@@ -1,24 +1,30 @@
 name: Sync and release
 
-# Every day: mirror upstream main into main, then build the latest upstream release with patch.sh
-# (Gladia's security floor) unless that build is already released. See README.md.
+# Every day: mirror upstream main into main, then build the newest upstream release of the vetted line
+# (LINE) with patch.sh (Gladia's security floor) unless that build is already released, and keep it the
+# repository's Latest release, the one gladia-enterprise's images install. See README.md.
 on:
   schedule:
     - cron: "41 2 * * *"  # 02:41 UTC, before gladia-enterprise's nightly image scan (03:17)
   workflow_dispatch:
     inputs:
       version:
-        description: upstream version to build (default the latest release), e.g. 0.30.0
+        description: upstream version to build (default the newest of the vetted line), e.g. 0.31.3; one that is not that newest is published as a pre-release
         required: false
       force:
         description: rebuild and replace the release when it exists
         type: boolean
         default: false
 
-permissions:
-  contents: write
+permissions: {}
 
 env:
+  # The upstream minor line gladia-enterprise's images are vetted on. Only its newest release becomes
+  # Latest; anything else (a newer minor or major, an older patch) is a pre-release. A new upstream
+  # minor is vetted from its pre-release (dispatch with its version), then promoted by a pull request
+  # that changes this line: the next run makes it Latest (2026-12-19: upstream 0.32.0 became Latest
+  # the day it came out, unvetted, because the plan took upstream's latest release).
+  LINE: "0.31"
   REV: "4"                 # bump when patch.sh changes: rebuilds the current upstream release
   RUST_TOOLCHAIN: "1.88.0" # as upstream's release (xpu/Cargo.lock requires 1.88)
   TRIVY_VERSION: "0.75.0"
@@ -32,6 +38,8 @@ jobs:
   sync:
     name: Sync main with upstream
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       # GITHUB_TOKEN cannot update .github/workflows: when upstream changed one, the merge needs
       # SYNC_TOKEN (a token with the workflow scope on this repository)
@@ -42,40 +50,31 @@ jobs:
   plan:
     name: Plan
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # gh release edit: the vetted release is put back as Latest when it is not
     outputs:
       version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
       tag: ${{ steps.plan.outputs.tag }}
+      channel: ${{ steps.plan.outputs.channel }}
       build: ${{ steps.plan.outputs.build }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ inputs.version }}
           FORCE: ${{ inputs.force }}
-        # The latest upstream tag comes from the public /releases/latest redirect, without credentials:
-        # the wandb organization has an IP allow list, so any authenticated call from a runner (gh api
-        # with this token) answers 403, and that JSON body once became the version (2026-11-12 to 22).
-        # Anything but X.Y.Z fails here, never a green plan with a broken version.
+        # Upstream's tags come from an unauthenticated git ls-remote: the wandb organization has an IP
+        # allow list, so any authenticated call from a runner (gh api with this token) answers 403, and
+        # that JSON body once became the version (2026-11-12 to 22). Anything but X.Y.Z fails here,
+        # never a green plan with a broken version.
         run: |
           set -euo pipefail
-          version="${VERSION#v}"
-          if [ -z "$version" ]; then
-            latest="$(curl -fsSIL --proto '=https' --retry 3 -o /dev/null -w '%{url_effective}' https://github.com/wandb/wandb/releases/latest)"
-            version="${latest##*/releases/tag/v}"
-          fi
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::upstream version is not X.Y.Z: ${version:0:200}"
-            exit 1
-          fi
-          tag="v${version}-gladia.${REV}"
-          build=true
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
-            build=false
-            echo "$tag is released: nothing to do"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
+          refs="$(git ls-remote --tags https://github.com/wandb/wandb.git 'v*')"
+          bash "$GITHUB_WORKSPACE/plan.sh" <<<"$refs"
 
   build:
     name: Build manylinux ${{ matrix.arch }}
@@ -83,6 +82,8 @@ jobs:
     if: needs.plan.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    permissions:
+      contents: read  # this job runs upstream's build and the built wheel: it never holds a write token
     strategy:
       fail-fast: true
       matrix:
@@ -93,12 +94,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: gladia
+          persist-credentials: false
       # A plain clone, without credentials: actions/checkout sends this repository's token, which the
       # wandb organization's IP allow list refuses (see the plan step)
       - name: Check out upstream
         env:
           VERSION: ${{ needs.plan.outputs.version }}
-        run: git clone --quiet --depth 1 --branch "v${VERSION}" https://github.com/wandb/wandb.git src
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        # the tag is a name upstream can move: both arches build the commit the plan read, and the
+        # release notes record it
+        run: |
+          git clone --quiet --depth 1 --branch "v${VERSION}" https://github.com/wandb/wandb.git src
+          test "$(git -C src rev-parse HEAD)" = "$COMMIT"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version: stable
@@ -144,8 +151,12 @@ jobs:
     name: Scan and release
     needs: [plan, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           pattern: wheel-*
@@ -169,11 +180,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.plan.outputs.tag }}
           VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+        # Latest is always said, never left to GitHub's default (the newest release): only the plan's
+        # "latest" channel takes it
         run: |
-          (cd dist && sha256sum *.whl > SHA256SUMS && cat SHA256SUMS)
-          notes="wandb ${VERSION} (upstream tag v${VERSION}) with Gladia's security floor (patch.sh at ${GITHUB_SHA::8}). Package version ${VERSION}+gladia.${REV}."
+          (cd dist && sha256sum -- *.whl > SHA256SUMS && cat SHA256SUMS)
+          notes="wandb ${VERSION} (upstream tag v${VERSION}, commit ${COMMIT}) with Gladia's security floor (patch.sh at ${GITHUB_SHA::8}). Package version ${VERSION}+gladia.${REV}."
+          flags=(--prerelease --latest=false)
+          if [ "$CHANNEL" = "latest" ]; then flags=(--prerelease=false --latest); fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.whl dist/SHA256SUMS --clobber
+            gh release edit "$TAG" "${flags[@]}"
           else
-            gh release create "$TAG" dist/*.whl dist/SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --notes "$notes"
+            gh release create "$TAG" dist/*.whl dist/SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --notes "$notes" "${flags[@]}"
           fi
